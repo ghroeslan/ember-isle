@@ -1,146 +1,97 @@
-// The screenshot scenes behind ?shot=start|day|night|end. Each one plays the real
-// rules forward from a fresh world for a fixed stretch, steered by a simple autopilot,
-// so the frame is what a short game really looks like and the same seed always gives
-// the same frame. No randomness here beyond the world's own seeded stream.
+// Ember Isle — guided shot scenarios for the screenshots.
+// Each setup mutates a fresh world into one fixed, deterministic scene.
+import { DAY_SECONDS, CYCLE_SECONDS, DAYS_TO_WIN, FIRE_FUEL_MAX } from './config.js';
+import { addMessage } from './world.js';
 
-import { STEP } from './config.js';
-import { nearestFire, phaseOf } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
+export const SHOT_NAMES = ['start', 'day', 'night', 'end'];
 
-// Action bits, matching input.js.
-const ACTION_EAT = 4;
-const ACTION_COOK = 8;
-const ACTION_BUILD_FIRE = 16;
-const ACTION_BUILD_WALL = 32;
-
-const SAMPLE = STEP;
-
-function dist(ax, ay, bx, by) {
-  return Math.hypot(bx - ax, by - ay);
-}
-
-function toward(px, py, tx, ty) {
-  const d = dist(px, py, tx, ty) || 1;
-  return { x: (tx - px) / d, y: (ty - py) / d };
-}
-
-function nearest(list, px, py, test) {
+function nearestKind(world, kind) {
+  const p = world.player;
   let best = null;
-  let bestDist = Infinity;
-  for (const item of list) {
-    if (test && !test(item)) continue;
-    const d = dist(px, py, item.x, item.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = item;
+  let bestD = Infinity;
+  for (const node of world.nodes) {
+    if (node.kind !== kind) continue;
+    const d = Math.hypot(node.x - p.x, node.y - p.y);
+    if (d < bestD) {
+      bestD = d;
+      best = node;
     }
   }
   return best;
 }
 
-/**
- * One step of the autopilot: a goal-based player that gathers by day, eats when
- * hungry, builds a campfire before dusk and shelters by it at night, fighting a wolf
- * only when it comes too close.
- */
-function autopilot(state) {
-  const p = state.player;
-  const inv = state.inventory;
-  const phase = phaseOf(state);
-  const idle = { move: { x: 0, y: 0 }, swing: null, actions: 0 };
-
-  // A wolf too close: swing at it.
-  const wolf = nearest(state.wolves, p.x, p.y, null);
-  if (wolf && dist(p.x, p.y, wolf.x, wolf.y) < 78) {
-    return { move: { x: 0, y: 0 }, swing: Math.atan2(wolf.y - p.y, wolf.x - p.x), actions: 0 };
+function setupDay(world) {
+  world.phase = 'playing';
+  world.time = 20;
+  world.day = 1;
+  world.inventory = { wood: 6, stone: 4, berry: 3, meat: 0, cooked: 1, fiber: 5 };
+  world.stats.gathered = 9;
+  const p = world.player;
+  // Pull one tree, one bush and one rock next to the player for a busy scene.
+  const tree = nearestKind(world, 'tree');
+  if (tree) {
+    tree.x = p.x + 120;
+    tree.y = p.y - 40;
+    tree.hits = 2;
   }
-  // A wolf hunting: fall back to the nearest campfire, or away from the wolf.
-  if (wolf) {
-    const fire = nearestFire(state, p.x, p.y, 500);
-    if (fire) return { move: toward(p.x, p.y, fire.x, fire.y), swing: null, actions: 0 };
-    const d = dist(p.x, p.y, wolf.x, wolf.y) || 1;
-    return { move: { x: (p.x - wolf.x) / d, y: (p.y - wolf.y) / d }, swing: null, actions: 0 };
+  const bush = nearestKind(world, 'bush');
+  if (bush) {
+    bush.x = p.x - 130;
+    bush.y = p.y + 70;
   }
-
-  // Hungry: eat what is at hand.
-  if (p.hunger < 42 && (inv.berry > 0 || inv.cooked > 0 || inv.meat > 0)) {
-    return { ...idle, actions: ACTION_EAT };
+  const rock = nearestKind(world, 'rock');
+  if (rock) {
+    rock.x = p.x + 60;
+    rock.y = p.y + 130;
   }
-  // Meat and a fire nearby: cook it.
-  if (inv.meat > 0 && nearestFire(state, p.x, p.y, 95)) {
-    return { ...idle, actions: ACTION_COOK };
-  }
-  // Dusk and able: build the campfire before dark.
-  if ((phase === 'day' || phase === 'dusk') && state.fires.length === 0 && inv.wood >= 3 && inv.stone >= 2 && state.timeOfDay > 0.4) {
-    return { ...idle, actions: ACTION_BUILD_FIRE };
-  }
-  // Night: stay by the fire.
-  if (phase === 'night' && state.fires.length > 0) {
-    const fire = state.fires[0];
-    if (dist(p.x, p.y, fire.x, fire.y) > 60) {
-      return { move: toward(p.x, p.y, fire.x, fire.y), swing: null, actions: 0 };
-    }
-    return idle;
-  }
-
-  // Gather: wood first, then stone, then berries, then fibre.
-  let target = null;
-  if (inv.wood < 6) {
-    target = nearest(state.trees, p.x, p.y, (t) => t.hp > 0);
-  }
-  if (!target && inv.stone < 4) {
-    target = nearest(state.rocks, p.x, p.y, (r) => r.hp > 0);
-  }
-  if (!target && inv.berry < 3) {
-    target = nearest(state.bushes, p.x, p.y, (b) => b.berries > 0);
-  }
-  if (!target && inv.fiber < 4) {
-    target = nearest(state.tufts, p.x, p.y, null);
-  }
-  if (!target) {
-    target = nearest(state.trees, p.x, p.y, (t) => t.hp > 0);
-  }
-  if (!target) return idle;
-  const d = dist(p.x, p.y, target.x, target.y);
-  const reach = 58 + (target.radius || 10);
-  if (d <= reach) {
-    return { move: { x: 0, y: 0 }, swing: Math.atan2(target.y - p.y, target.x - p.x), actions: 0 };
-  }
-  return { move: toward(p.x, p.y, target.x, target.y), swing: null, actions: 0 };
+  p.swing = 0.28;
+  p.facing = { x: 1, y: 0 };
+  addMessage(world, 'Pohon tumbang! Kayu +1.');
 }
 
-/** Run the world forward `seconds` with the autopilot, or until `stop` says to halt. */
-function simulate(world, seconds, stop) {
-  const steps = Math.floor(seconds / SAMPLE);
-  for (let i = 0; i < steps; i += 1) {
-    const ctl = autopilot(world.state);
-    world.step(SAMPLE, ctl);
-    if (world.state.over) break;
-    if (stop && stop(world.state)) break;
-  }
+function setupNight(world) {
+  world.phase = 'playing';
+  world.time = DAY_SECONDS + 12;
+  world.day = 1;
+  world.wasNight = true;
+  world.inventory = { wood: 4, stone: 2, berry: 1, meat: 1, cooked: 0, fiber: 3 };
+  world.stats.gathered = 12;
+  const p = world.player;
+  world.fires.push({ x: p.x + 110, y: p.y + 50, fuel: FIRE_FUEL_MAX - 15 });
+  world.wolves.push(
+    { x: p.x + 260, y: p.y - 80, state: 'chase', biteCd: 0, repelled: false },
+    { x: p.x - 240, y: p.y + 110, state: 'chase', biteCd: 0, repelled: false },
+  );
+  addMessage(world, 'Malam tiba. Serigala mendekat — tetap dekat api!');
 }
 
-/**
- * Set `world` to the named scene (start, day, night or end; any other name is start)
- * and return the screen to draw over it.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'day' && name !== 'night' && name !== 'end') {
-    simulate(world, 5, null);
-    return { screen: SCREEN_TITLE };
+function setupEnd(world) {
+  world.phase = 'won';
+  world.time = DAYS_TO_WIN * CYCLE_SECONDS;
+  world.day = DAYS_TO_WIN;
+  world.inventory = { wood: 5, stone: 3, berry: 2, meat: 0, cooked: 2, fiber: 4 };
+  world.stats = { gathered: 27, cooked: 3, built: 2, eaten: 5, wolvesRepelled: 2, bites: 1 };
+  world.player.hp = 64;
+  world.player.food = 58;
+}
+
+export function setupShot(world, name) {
+  if (name === 'start') {
+    world.phase = 'title';
+    world.time = 0;
+    return;
   }
   if (name === 'day') {
-    // 25 s of a 75 s day lands mid-day (phase 'day' ends at 0.55): bright daylight
-    // with the autopilot already gathering, not dusk or night.
-    simulate(world, 25, null);
-    return { screen: SCREEN_PLAY };
+    setupDay(world);
+    return;
   }
   if (name === 'night') {
-    simulate(world, 130, (state) => phaseOf(state) === 'night' && state.wolves.length > 0 && state.fires.length > 0);
-    simulate(world, 4, null);
-    return { screen: SCREEN_PLAY };
+    setupNight(world);
+    return;
   }
-  simulate(world, 400, null);
-  return { screen: world.state.won ? SCREEN_WIN : SCREEN_OVER };
+  if (name === 'end') {
+    setupEnd(world);
+    return;
+  }
+  throw new Error(`unknown shot: ${name}`);
 }

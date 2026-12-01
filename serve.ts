@@ -1,14 +1,12 @@
-// A tiny static server for play-testing: serves game/ at http://localhost:8080.
-// Standard library only, no dependencies, no network beyond localhost.
-
-import { createReadStream, existsSync, statSync } from 'node:fs';
+// Ember Isle — static file server for local play and screenshots.
+// Serves game/ at http://localhost:8080 (or $PORT). Run: node serve.ts
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { join, extname, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const root = join(here, 'game');
-const PORT = 8080;
+const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), 'game');
+const PORT = Number(process.env.PORT ?? 8080);
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -18,24 +16,39 @@ const TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
 };
 
 const server = createServer((req, res) => {
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  let path = decodeURIComponent(url.pathname);
-  if (path === '/') path = '/index.html';
-  const file = join(root, path);
-  if (!file.startsWith(root) || !existsSync(file) || !statSync(file).isFile()) {
-    res.writeHead(404, { 'content-type': 'text/plain' });
-    res.end('not found');
-    return;
+  try {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (url.pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const rel = url.pathname === '/' ? '/index.html' : url.pathname;
+    const file = join(ROOT, normalize(rel).replace(/^(\.\.[/\\])+/, ''));
+    if (file !== ROOT && !file.startsWith(ROOT + sep)) {
+      res.writeHead(403);
+      res.end('forbidden');
+      return;
+    }
+    if (!existsSync(file) || !statSync(file).isFile()) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
+    res.end(readFileSync(file));
+  } catch {
+    res.writeHead(500);
+    res.end('server error');
   }
-  const ext = path.slice(path.lastIndexOf('.'));
-  res.writeHead(200, { 'content-type': TYPES[ext] ?? 'application/octet-stream' });
-  createReadStream(file).pipe(res);
 });
 
 server.listen(PORT, () => {
-  console.log(`Ember Isle at http://localhost:${PORT}`);
+  console.log(`Ember Isle: serving game/ at http://localhost:${PORT}`);
 });

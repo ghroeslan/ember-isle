@@ -1,194 +1,91 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
-// steps (several in a slow frame, none in a fast one), and the renderer paints what is
-// there. The game moves between five screens: title, play, paused, game over and win.
-//
-// ?seed=N fixes the world. ?shot=start|day|night|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HURT, EVENT_OVER, EVENT_WIN } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
+// Ember Isle — entry point: canvas, game loop, camera, URL shots, debug hooks.
+import { VIEW_W, VIEW_H, WORLD_W, WORLD_H } from './config.js';
+import { createWorld, startGame, update } from './world.js';
+import { draw } from './render.js';
+import { createInput } from './input.js';
 import { createAudio } from './audio.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { setupShot, SHOT_NAMES } from './shots.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(window.location.search);
+const seed = Number(params.get('seed') ?? 1) || 1;
+const shot = params.get('shot');
+
 const audio = createAudio();
+const input = createInput(canvas);
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+let world = createWorld(seed);
+if (shot && SHOT_NAMES.includes(shot)) {
+  setupShot(world, shot);
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function cameraFor(worldState) {
+  const p = worldState.player;
+  return {
+    x: Math.max(0, Math.min(WORLD_W - VIEW_W, p.x - VIEW_W / 2)),
+    y: Math.max(0, Math.min(WORLD_H - VIEW_H, p.y - VIEW_H / 2)),
+  };
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, world.score());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+let frames = 0;
+let last = performance.now();
+
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  const state = input.poll();
+  const cam = cameraFor(world);
+  if (state.click) {
+    state.clickWorld = { x: cam.x + state.click.x, y: cam.y + state.click.y };
   }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
-  window.addEventListener('keydown', () => audio.unlock(), { once: true });
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-  /** Action bits for this frame that are not start/pause (eat, cook, build, refuel). */
-  let frameActions = 0;
-
-  // Read-only snapshot for play-testing (used by the screenshot script, never by play).
-  window.__emberDebug = () => ({
-    screen,
-    day: world.state.day,
-    timeOfDay: Number(world.state.timeOfDay.toFixed(3)),
-    health: Math.round(world.state.player.health),
-    hunger: Math.round(world.state.player.hunger),
-    inventory: { ...world.state.inventory },
-    wolves: world.state.wolves.length,
-    fires: world.state.fires.length,
-    over: world.state.over,
-    won: world.state.won,
-    score: world.score(),
-  });
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes.
-  function announce(message) {
-    status.textContent = message;
+  if (state.start) {
+    audio.unlock();
+    if (world.phase === 'title') {
+      startGame(world);
+    } else if (world.phase === 'won' || world.phase === 'lost') {
+      world = createWorld(seed);
+      startGame(world);
+    }
   }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    frameActions = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Survive 3 days on Ember Isle.');
+  const events = update(world, state, dt);
+  for (const e of events) {
+    if (e.type === 'gather') audio.sfx('gather');
+    else if (e.type === 'pickup') audio.sfx('pickup');
+    else if (e.type === 'eat') audio.sfx('eat');
+    else if (e.type === 'cook') audio.sfx('cook');
+    else if (e.type === 'fuel') audio.sfx('fuel');
+    else if (e.type === 'build') audio.sfx('build');
+    else if (e.type === 'bite') audio.sfx('bite');
+    else if (e.type === 'repel') audio.sfx('repel');
+    else if (e.type === 'dawn') audio.sfx('dawn');
+    else if (e.type === 'night') audio.sfx('night');
+    else if (e.type === 'fireOut') audio.sfx('fireOut');
+    else if (e.type === 'won') audio.sfx('won');
+    else if (e.type === 'lost') audio.sfx('lost');
   }
-
-  function endGame(won) {
-    screen = won ? SCREEN_WIN : SCREEN_OVER;
-    const score = world.score();
-    if (score > best) {
-      best = score;
-      saveBest(best);
-    }
-    announce(won ? `You survived! Score ${score}.` : `Game over. Score ${score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER || screen === SCREEN_WIN)) {
-      startGame();
-      return;
-    }
-    // CONFIRM is consumed when it resumes from pause; on the play screen it stays a
-    // gameplay bit, so Space swings the axe.
-    let consumed = ACTION_PAUSE;
-    if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-      consumed |= ACTION_CONFIRM;
-    }
-    frameActions |= actions & ~consumed;
-  }
-
-  /** One fixed step; `actions` are this frame's gameplay bits, applied once. */
-  function step(actions) {
-    const move = input.move();
-    const click = input.takeClick();
-    let swing = null;
-    if (click) {
-      const logical = renderer.toLogical(click.x, click.y);
-      const hitButton = renderer.buttons(world.state).find(
-        (b) => logical.x >= b.x && logical.x <= b.x + b.w && logical.y >= b.y && logical.y <= b.y + b.h,
-      );
-      if (hitButton && hitButton.enabled) {
-        const bits = { fire: 16, wall: 32, eat: 4, cook: 8, fuel: 64 }[hitButton.id] ?? 0;
-        world.step(0, { move: { x: 0, y: 0 }, swing: null, actions: bits });
-        audio.build();
-        return;
-      }
-      swing = Math.atan2(logical.y - world.state.player.y, logical.x - world.state.player.x);
-      audio.chop();
-    }
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { move: { x: 0, y: 0 }, swing: null, actions: 0 });
-      return;
-    }
-    // Space during play swings the axe toward where the player faces.
-    if (actions & ACTION_CONFIRM && screen === SCREEN_PLAY) {
-      swing = world.state.player.facing;
-      audio.chop();
-    }
-    const events = world.step(STEP, { move, swing, actions });
-    if (events & EVENT_HURT) audio.hurt();
-    if (events & EVENT_WIN) endGame(true);
-    else if (events & EVENT_OVER) endGame(false);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      let first = true;
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step(first ? frameActions : 0);
-        first = false;
-        accumulator -= STEP;
-      }
-      frameActions = 0;
-    } else {
-      accumulator = 0;
-      frameActions = 0;
-    }
-    renderer.draw(world.state, screen, Math.max(best, world.score()));
-  }
-
-  // Leaving the tab pauses a running game rather than letting wolves hunt unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Ember Isle. Press Space or click to start.');
+  draw(ctx, world, cameraFor(world));
+  frames += 1;
+  if (frames >= 2) window.__shotReady = true;
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+window.__emberDebug = () => ({
+  phase: world.phase,
+  day: world.day,
+  time: Math.round(world.time * 100) / 100,
+  hp: Math.round(world.player.hp * 10) / 10,
+  food: Math.round(world.player.food * 10) / 10,
+  inventory: { ...world.inventory },
+  wolves: world.wolves.length,
+  fires: world.fires.length,
+  nodes: world.nodes.length,
+  player: {
+    x: Math.round(world.player.x),
+    y: Math.round(world.player.y),
+  },
+  stats: { ...world.stats },
+});
+
+window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
+requestAnimationFrame(frame);

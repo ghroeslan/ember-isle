@@ -1,97 +1,114 @@
-// Keyboard and mouse: movement keys, action keys, and clicks. The game reads the
-// held keys every step and takes queued one-shot actions (clicks and key presses)
-// once each.
+// Ember Isle — keyboard and mouse input.
+// Produces one plain state object per frame that world.js consumes; this module
+// owns the DOM listeners and nothing else, so the game logic stays testable.
+import { VIEW_W, VIEW_H } from './config.js';
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_EAT = 4;
-export const ACTION_COOK = 8;
-export const ACTION_BUILD_FIRE = 16;
-export const ACTION_BUILD_WALL = 32;
-export const ACTION_REFUEL = 64;
-
-/** Which key fires which one-shot action. */
-const KEY_ACTIONS = {
-  Space: ACTION_CONFIRM,
-  Enter: ACTION_CONFIRM,
-  KeyP: ACTION_PAUSE,
-  Escape: ACTION_PAUSE,
-  KeyE: ACTION_EAT,
-  KeyC: ACTION_COOK,
-  Digit1: ACTION_BUILD_FIRE,
-  Digit2: ACTION_BUILD_WALL,
-  KeyF: ACTION_REFUEL,
+const MOVE_KEYS = {
+  KeyW: { x: 0, y: -1 },
+  ArrowUp: { x: 0, y: -1 },
+  KeyS: { x: 0, y: 1 },
+  ArrowDown: { x: 0, y: 1 },
+  KeyA: { x: -1, y: 0 },
+  ArrowLeft: { x: -1, y: 0 },
+  KeyD: { x: 1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
 };
 
-const ARROWS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+const HANDLED = new Set([
+  ...Object.keys(MOVE_KEYS),
+  'Space',
+  'KeyE',
+  'KeyC',
+  'KeyF',
+  'KeyB',
+]);
 
 export function createInput(canvas) {
-  const held = new Set();
-  let queued = 0;
-  /** Latest pointer position in canvas CSS pixels, plus the last click. */
-  const pointer = { x: 0, y: 0, clicked: false, clickX: 0, clickY: 0 };
+  const keys = new Set();
+  const pressed = new Set();
+  let click = null;
+  let mouse = { x: VIEW_W / 2, y: VIEW_H / 2 };
 
-  function codeOf(event) {
-    return event.code || '';
+  function toCanvas(e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - r.left) / r.width) * VIEW_W,
+      y: ((e.clientY - r.top) / r.height) * VIEW_H,
+    };
   }
 
-  window.addEventListener('keydown', (event) => {
-    const code = codeOf(event);
-    const action = KEY_ACTIONS[code];
-    if (action !== undefined) {
-      queued |= action;
-      event.preventDefault();
+  function onKeyDown(e) {
+    if (!HANDLED.has(e.code)) return;
+    e.preventDefault();
+    if (!keys.has(e.code)) pressed.add(e.code);
+    keys.add(e.code);
+  }
+
+  function onKeyUp(e) {
+    keys.delete(e.code);
+  }
+
+  function onMouseMove(e) {
+    mouse = toCanvas(e);
+  }
+
+  function onMouseDown(e) {
+    mouse = toCanvas(e);
+    click = { ...mouse };
+  }
+
+  function onBlur() {
+    keys.clear();
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mousedown', onMouseDown);
+
+  function axis() {
+    let x = 0;
+    let y = 0;
+    for (const code of keys) {
+      const d = MOVE_KEYS[code];
+      if (d) {
+        x += d.x;
+        y += d.y;
+      }
     }
-    held.add(code);
-    if (ARROWS.includes(code)) event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    held.delete(codeOf(event));
-  });
-  window.addEventListener('blur', () => {
-    held.clear();
-  });
-
-  function trackPointer(event) {
-    const rect = canvas.getBoundingClientRect();
-    pointer.x = event.clientX - rect.left;
-    pointer.y = event.clientY - rect.top;
-  }
-  canvas.addEventListener('pointermove', trackPointer);
-  canvas.addEventListener('pointerdown', (event) => {
-    trackPointer(event);
-    pointer.clicked = true;
-    pointer.clickX = pointer.x;
-    pointer.clickY = pointer.y;
-  });
-
-  function down(...codes) {
-    return codes.some((code) => held.has(code));
+    if (x !== 0 && y !== 0) {
+      const inv = 1 / Math.hypot(x, y);
+      x *= inv;
+      y *= inv;
+    }
+    return { x, y };
   }
 
   return {
-    pointer,
-    /** Movement direction from the held keys: { x, y }, each -1, 0 or 1. */
-    move() {
-      const x = (down('KeyD', 'ArrowRight') ? 1 : 0) - (down('KeyA', 'ArrowLeft') ? 1 : 0);
-      const y = (down('KeyS', 'ArrowDown') ? 1 : 0) - (down('KeyW', 'ArrowUp') ? 1 : 0);
-      if (x !== 0 && y !== 0) {
-        const n = Math.SQRT1_2;
-        return { x: x * n, y: y * n };
-      }
-      return { x, y };
+    // Snapshot the frame's input for world.update, then clear the edge flags.
+    poll() {
+      const state = {
+        axis: axis(),
+        interact: pressed.has('Space') || click !== null,
+        eat: pressed.has('KeyE'),
+        cook: pressed.has('KeyC'),
+        fuel: pressed.has('KeyF'),
+        build: pressed.has('KeyB'),
+        start: pressed.has('Space'),
+        click,
+        mouse: { ...mouse },
+      };
+      pressed.clear();
+      click = null;
+      return state;
     },
-    /** One-shot actions queued since the last take, as a bitmask. */
-    takeActions() {
-      const taken = queued;
-      queued = 0;
-      return taken;
-    },
-    /** A queued pointer click, once: { x, y } in CSS pixels, or null. */
-    takeClick() {
-      if (!pointer.clicked) return null;
-      pointer.clicked = false;
-      return { x: pointer.clickX, y: pointer.clickY };
+    detach() {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      canvas.removeEventListener('mousemove', onMouseMove);
+      canvas.removeEventListener('mousedown', onMouseDown);
     },
   };
 }
